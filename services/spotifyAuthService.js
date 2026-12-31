@@ -13,20 +13,49 @@ let currentTotpVersion = null;
 let lastFetchTime = 0;
 const FETCH_INTERVAL = 60 * 60 * 1000; // 1 hour in milliseconds
 
-// Initialize TOTP secrets on startup
+// Cache do accessToken em memória para evitar 2 requisições a cada música
+let cachedAccessToken = null;
+let cachedAccessTokenSpDc = null;
+let cachedAccessTokenExpiresAt = 0;
+
+// Evita inicialização duplicada do TOTP no startup
+let totpInitPromise = null;
+let totpIntervalStarted = false;
+
+export function invalidateTokenCache() {
+  cachedAccessToken = null;
+  cachedAccessTokenSpDc = null;
+  cachedAccessTokenExpiresAt = 0;
+}
+
+function obterSpDcAtual() {
+  return (process.env.SP_DC || SP_DC || "").trim();
+}
+
+// Initialize TOTP secrets on startup (single-flight)
 initializeTOTPSecrets();
 
-// Set up periodic updates
-setInterval(updateTOTPSecrets, FETCH_INTERVAL);
-
 async function initializeTOTPSecrets() {
-  try {
-    await updateTOTPSecrets();
-  } catch (error) {
-    console.error('Failed to initialize TOTP secrets:', error);
-    // Fallback to the original hardcoded secret
-    useFallbackSecret();
-  }
+  if (currentTotp) return;
+  if (totpInitPromise) return totpInitPromise;
+
+  totpInitPromise = (async () => {
+    try {
+      await updateTOTPSecrets();
+    } catch (error) {
+      console.error('Failed to initialize TOTP secrets:', error);
+      useFallbackSecret();
+    } finally {
+      totpInitPromise = null;
+    }
+
+    if (!totpIntervalStarted) {
+      totpIntervalStarted = true;
+      setInterval(updateTOTPSecrets, FETCH_INTERVAL);
+    }
+  })();
+
+  return totpInitPromise;
 }
 
 async function updateTOTPSecrets() {
@@ -110,32 +139,86 @@ function useFallbackSecret() {
   console.log('Using fallback TOTP secret');
 }
 
-export async function getToken(reason = "init", productType = "mobile-web-player") {
+export async function getToken(reason = "init", productType = "mobile-web-player", forceRefresh = false) {
+  const spDc = obterSpDcAtual();
+  if (!spDc) {
+    invalidateTokenCache();
+    throw new Error("SP_DC nao configurado");
+  }
+
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    cachedAccessToken &&
+    cachedAccessTokenSpDc === spDc &&
+    now < cachedAccessTokenExpiresAt - 60000
+  ) {
+    return cachedAccessToken;
+  }
+
   // Ensure we have a TOTP instance
   if (!currentTotp) {
     await initializeTOTPSecrets();
   }
 
-  const payload = await generateAuthPayload(reason, productType);
+  const payload = await generateAuthPayload(reason, productType, spDc);
 
   const url = new URL("https://open.spotify.com/api/token");
   Object.entries(payload).forEach(([key, value]) => url.searchParams.append(key, value));
 
   const response = await axios.get(url.toString(), {
+    timeout: 8000,
     headers: {
       'User-Agent': userAgent(),
       'Origin': 'https://open.spotify.com/',
       'Referer': 'https://open.spotify.com/',
-      'Cookie': `sp_dc=${process.env.SP_DC || SP_DC}`,
+      'Cookie': `sp_dc=${spDc}`,
     },
   });
 
-  return response.data?.accessToken;
+  const accessToken = response.data?.accessToken;
+  if (!accessToken) {
+    invalidateTokenCache();
+    throw new Error("Resposta do Spotify sem accessToken");
+  }
+
+  const expMs = Number(response.data?.accessTokenExpirationTimestampMs);
+  cachedAccessToken = accessToken;
+  cachedAccessTokenSpDc = spDc;
+  cachedAccessTokenExpiresAt = Number.isFinite(expMs) && expMs > now
+    ? expMs
+    : now + 50 * 60 * 1000;
+
+  return accessToken;
 }
 
-async function generateAuthPayload(reason, productType) {
+export async function checkAuthStatus() {
+  const spDc = obterSpDcAtual();
+  if (!spDc) {
+    return { configured: false, valid: false, reason: "missing_sp_dc" };
+  }
+  try {
+    await getToken("init", "mobile-web-player", false);
+    return {
+      configured: true,
+      valid: true,
+      expiresAt: cachedAccessTokenExpiresAt || null,
+    };
+  } catch (err) {
+    const status = err?.response?.status || 0;
+    invalidateTokenCache();
+    return {
+      configured: true,
+      valid: false,
+      reason: status === 401 || status === 403 ? "expired_or_invalid" : "auth_error",
+      status,
+    };
+  }
+}
+
+async function generateAuthPayload(reason, productType, spDc) {
   const localTime = Date.now();
-  const serverTime = await getServerTime();
+  const serverTime = await getServerTime(spDc);
 
   return {
     reason,
@@ -146,14 +229,16 @@ async function generateAuthPayload(reason, productType) {
   };
 }
 
-async function getServerTime() {
+async function getServerTime(spDc) {
   try {
+    const cookieAtual = spDc || obterSpDcAtual();
     const { data } = await axios.get("https://open.spotify.com/api/server-time", {
+      timeout: 5000,
       headers: {
         'User-Agent': userAgent(),
         'Origin': 'https://open.spotify.com/',
         'Referer': 'https://open.spotify.com/',
-        'Cookie': `sp_dc=${SP_DC}`,
+        'Cookie': `sp_dc=${cookieAtual}`,
       },
     });
 
