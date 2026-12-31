@@ -38,7 +38,13 @@ export async function getCanvases(trackUri) {
     const parsed = CanvasResponse.deserializeBinary(response.data).toObject();
     return parsed;
   } catch (error) {
-    console.error(`Canvas request error:`, error);
+    const status = error?.response?.status;
+    const msg = error?.message || 'unknown_error';
+    const detail = error?.response?.data && typeof error.response.data === 'object'
+      ? JSON.stringify(error.response.data)
+      : '';
+    // Nunca imprime o objeto Axios completo para evitar vazamento de Cookie sp_dc nos logs
+    console.error(`Canvas request error: status=${status || 'none'} msg=${msg}${detail ? ' detail=' + detail : ''}`);
     return null;
   }
 }

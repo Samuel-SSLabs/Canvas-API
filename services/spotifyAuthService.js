@@ -5,7 +5,10 @@ import dotenv from "dotenv";
 dotenv.config();
 
 const SP_DC = process.env.SP_DC;
-const SECRETS_URL = "https://raw.githubusercontent.com/xyloflake/spot-secrets-go/refs/heads/main/secrets/secretDict.json";
+const SECRETS_URLS = [
+  "https://raw.githubusercontent.com/xyloflake/spot-secrets-go/refs/heads/main/secrets/secretDict.json",
+  "https://cdn.jsdelivr.net/gh/xyloflake/spot-secrets-go@main/secrets/secretDict.json"
+];
 
 // Global variables to store the current TOTP configuration
 let currentTotp = null;
@@ -49,7 +52,7 @@ async function initializeTOTPSecrets() {
       totpInitPromise = null;
     }
 
-    if (!totpIntervalStarted) {
+    if (!totpIntervalStarted && !process.env.VERCEL) {
       totpIntervalStarted = true;
       setInterval(updateTOTPSecrets, FETCH_INTERVAL);
     }
@@ -87,7 +90,7 @@ async function updateTOTPSecrets() {
       console.log(`No new TOTP secrets found, using version ${newestVersion}`);
     }
   } catch (error) {
-    console.error('Failed to update TOTP secrets:', error);
+    console.error('Failed to update TOTP secrets:', error?.message || 'unknown_error');
     // Keep using current TOTP if available, otherwise use fallback
     if (!currentTotp) {
       useFallbackSecret();
@@ -96,18 +99,24 @@ async function updateTOTPSecrets() {
 }
 
 async function fetchSecretsFromGitHub() {
-  try {
-    const response = await axios.get(SECRETS_URL, {
-      timeout: 10000,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+  let lastErr = null;
+  for (const url of SECRETS_URLS) {
+    try {
+      const response = await axios.get(url, {
+        timeout: 4000,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+        }
+      });
+      if (response.data && typeof response.data === 'object') {
+        return response.data;
       }
-    });
-    return response.data;
-  } catch (error) {
-    console.error('Failed to fetch secrets from GitHub:', error.message);
-    throw error;
+    } catch (error) {
+      lastErr = error;
+      console.error(`Failed to fetch secrets from ${new URL(url).hostname}:`, error?.message || 'unknown_error');
+    }
   }
+  throw lastErr || new Error('All TOTP secret sources failed');
 }
 
 function findNewestVersion(secrets) {
@@ -122,21 +131,19 @@ function createTotpSecret(data) {
 }
 
 function useFallbackSecret() {
-  // Fallback to the original hardcoded secret
-  // This secret will most likely fail because Spotify is rotating the secrets every couple of days
-  // This is really just kept in here for reference
-  const fallbackData = [99, 111, 47, 88, 49, 56, 118, 65, 52, 67, 50, 104, 117, 101, 55, 94, 95, 75, 94, 49, 69, 36, 85, 64, 74, 60];
+  // Fallback atualizado (versão 61) caso as fontes remotas estejam lentas ou indisponíveis (ex.: cold start na Vercel)
+  const fallbackData = [44, 55, 47, 42, 70, 40, 34, 114, 76, 74, 50, 111, 120, 97, 75, 76, 94, 102, 43, 69, 49, 120, 118, 80, 64, 78];
   const totpSecret = createTotpSecret(fallbackData);
-  
+
   currentTotp = new OTPAuth.TOTP({
     period: 30,
     digits: 6,
     algorithm: "SHA1",
     secret: totpSecret
   });
-  
-  currentTotpVersion = "19"; // Fallback version
-  console.log('Using fallback TOTP secret');
+
+  currentTotpVersion = "61";
+  console.log('Using fallback TOTP secret v61');
 }
 
 export async function getToken(reason = "init", productType = "mobile-web-player", forceRefresh = false) {
